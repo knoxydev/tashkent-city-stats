@@ -1,0 +1,7 @@
+# Python 3.11+  ·  pip install -r requirements.txt
+# проверено на: osmium 4.4.0, shapely 2.2.0, matplotlib 3.11.2, numpy 2.5.3 (Python 3.13)
+
+osmium>=4.0,<5        # pyosmium: чтение .osm.pbf (FileProcessor, фильтры)
+shapely>=2.1,<3       # геометрия; orient_polygons появился в 2.1
+matplotlib>=3.8,<4    # рендер карты
+numpy>=1.26,<3
