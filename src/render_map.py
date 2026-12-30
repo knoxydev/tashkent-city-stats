@@ -60,6 +60,9 @@ for k in ("service", "pedestrian"):
 for k in ("footway", "path", "cycleway", "steps", "track", "bridleway"):
     HW[k] = "path"
 MARK_COLORS = ["#d6336c", "#1c7ed6", "#2f9e44", "#f08c00", "#7048e8", "#0c8599"]
+# заливка районов: соседние районы получают разные цвета
+DISTRICT_FILLS = ["#f4a259", "#5b8e7d", "#bc4b51", "#8cb369", "#6c8ead", "#b07bac", "#e9c46a"]
+DISTRICT_LINE = "#3b3456"
 METRO_COLOR_FALLBACK = "#555555"
 
 
@@ -75,6 +78,9 @@ def parse_args():
     p.add_argument("--title", default=None)
     p.add_argument("--no-metro", action="store_true", help="не рисовать метро")
     p.add_argument("--no-buildings", action="store_true")
+    p.add_argument("--districts", nargs="?", const="6", metavar="ADMIN_LEVEL",
+                   help="подсветить административные районы (по умолчанию admin_level=6). "
+                        "С --boundary берутся только районы, лежащие внутри города")
     p.add_argument("--mark", action="append", default=[], help="KEY=VALUE[,KEY=VALUE] — слой точек по тегам")
     p.add_argument("--points", help="CSV со своими точками: lat,lon,label")
     p.add_argument("--max-labels", type=int, default=80, help="не подписывать слой, если в нём больше точек")
@@ -124,11 +130,12 @@ def load(args):
     marks = [{"cond": parse_mark(m), "label": m, "pts": []} for m in args.mark]
     metro_cond = [("railway", "station"), ("station", "subway")]
     stations = []
+    districts = []                       # (геометрия, имя)
 
     fp = (osmium.FileProcessor(args.pbf)
           .with_locations()
           .with_areas(osmium.filter.KeyFilter("building", "natural", "water", "waterway",
-                                               "landuse", "leisure")))
+                                               "landuse", "leisure", "boundary")))
 
     def add_point(tags, geom):
         if not args.no_metro and tags_match(tags, metro_cond):
@@ -140,6 +147,13 @@ def load(args):
     for o in fp:
         t = o.tags
         if o.is_area():
+            if (args.districts and not o.from_way() and t.get("boundary") == "administrative"
+                    and t.get("admin_level") == args.districts):
+                try:
+                    districts.append((shapely.from_wkb(wkb.create_multipolygon(o)), name_of(dict(t), args.lang)))
+                except Exception:
+                    pass
+                continue
             cls = classify_area(t)
             if cls and not (cls == "building" and args.no_buildings):
                 try:
@@ -217,7 +231,27 @@ def load(args):
         col = m["colour"] or next((routes[r]["colour"] for r in m["routes"] if r in routes), None)
         if col in metro:
             metro[col]["name"] = m["name"]
-    return polys, lines, metro, stations, marks
+    return polys, lines, metro, stations, marks, districts
+
+
+def color_districts(geoms):
+    """Жадная раскраска: районы с общей границей получают разные цвета."""
+    cols = []
+    for i, g in enumerate(geoms):
+        used = {cols[j] for j in range(i) if g.buffer(1e-6).intersects(geoms[j])}
+        cols.append(next(c for c in DISTRICT_FILLS + DISTRICT_FILLS if c not in used)
+                    if len(used) < len(DISTRICT_FILLS) else DISTRICT_FILLS[i % len(DISTRICT_FILLS)])
+    return cols
+
+
+def label_point(g):
+    """Точка внутри полигона, максимально удалённая от краёв (лучше центроида для вытянутых районов)."""
+    from shapely.ops import polylabel
+    poly = max(getattr(g, "geoms", [g]), key=lambda p: p.area)
+    try:
+        return polylabel(poly, tolerance=0.0005)
+    except Exception:
+        return poly.representative_point()
 
 
 # ------------------------------------------------------------- рисунок ----
@@ -250,12 +284,20 @@ def draw_polys(ax, geoms, color, z):
 
 def main():
     args = parse_args()
-    polys, lines, metro, stations, marks = load(args)
+    polys, lines, metro, stations, marks, districts = load(args)
+    if args.no_metro:
+        metro = {}
 
     boundary = None
     if args.boundary:
         with open(args.boundary, encoding="utf-8") as f:
             boundary = shape(json.load(f)["geometry"])
+    if districts and boundary is not None:
+        # соседние районы области тоже попадают в выгрузку — оставляем только те, что внутри города
+        districts = [(g, n) for g, n in districts if g.intersection(boundary).area / g.area > 0.9]
+    if args.districts:
+        print(f"районов: {len(districts)}" + (" — " + ", ".join(n for _, n in districts) if districts else
+              " (не найдено: проверьте --districts ADMIN_LEVEL)"))
 
     # область рисования
     if args.bbox:
@@ -303,6 +345,21 @@ def main():
             x, y = poly.exterior.xy
             ax.plot(x, y, color=STYLE["boundary"], lw=0.9, ls=(0, (6, 3)), zorder=5)
 
+    # районы: полупрозрачная заливка поверх зданий + контур с белой подложкой
+    if districts:
+        cols = color_districts([g for g, _ in districts])
+        for (g, _), col in zip(districts, cols):
+            path = compound_path([g])
+            if path is not None:
+                ax.add_patch(PathPatch(path, facecolor=col, alpha=0.22, edgecolor="none", zorder=3.5))
+        rings = [np.asarray(r.coords) for g, _ in districts for p in getattr(g, "geoms", [g])
+                 for r in [p.exterior, *p.interiors]]
+        lw = 1.5 * min(zoom, 2.5)
+        ax.add_collection(LineCollection(rings, colors="white", linewidths=lw * 2.6, alpha=0.85,
+                                         capstyle="round", joinstyle="round", zorder=5.4))
+        ax.add_collection(LineCollection(rings, colors=DISTRICT_LINE, linewidths=lw,
+                                         capstyle="round", joinstyle="round", zorder=5.5))
+
     halo = [pe.withStroke(linewidth=2.2, foreground=STYLE["label_halo"])]
     legend = []
     renderer = fig.canvas.get_renderer()
@@ -326,6 +383,18 @@ def main():
             else:
                 a.remove()
         placed.append(first[1])          # места нет — оставляем позицию по умолчанию
+
+    # подписи районов ставим первыми, чтобы подписи станций их обходили
+    for g, name in districts:
+        pt = label_point(g)
+        if not (minx <= pt.x <= maxx and miny <= pt.y <= maxy) or not name:
+            continue
+        text = name.replace(" район", "\nрайон").replace(" Tumani", "\ntumani").replace(" tumani", "\ntumani") \
+                   .replace(" District", "\nDistrict").replace(" district", "\ndistrict")
+        a = ax.text(pt.x, pt.y, text, ha="center", va="center", fontsize=fs * 1.9, weight="bold",
+                    color=DISTRICT_LINE, linespacing=1.0, path_effects=[pe.withStroke(linewidth=3, foreground="white")],
+                    zorder=8.5)
+        placed.append(a.get_window_extent(renderer).expanded(1.05, 1.1))
 
     # метро: линии + станции, станция красится в цвет ближайшей линии
     other = metro.pop("_other", None)
